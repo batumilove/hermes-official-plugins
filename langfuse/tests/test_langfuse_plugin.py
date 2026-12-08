@@ -478,7 +478,7 @@ class TestPlaceholderKeyDetection:
         trace at flush time (hermes-agent#51399)."""
         self._clear_env(monkeypatch)
         msg = self._fresh_plugin()._validate_langfuse_key(env_name, value)
-        assert msg is not None and env_name in msg and "template" in msg
+        assert msg == f"{env_name} (looks like a template value)"
 
     def test_validate_langfuse_key_accepts_uuid_shaped_keys(self, monkeypatch):
         """Issued remainders are hex + dashes; no template fragment can match them."""
@@ -502,12 +502,9 @@ class TestPlaceholderKeyDetection:
         with caplog.at_level(logging.WARNING, logger=self.LOGGER_NAME):
             assert plugin._get_langfuse() is None
         text = caplog.text
-        assert "HERMES_LANGFUSE_PUBLIC_KEY" in text
-        assert "'placeholder'" in text
-        assert "pk-lf-" in text
-        # The valid secret value must NOT appear (the var NAME does, in
-        # the "or unset ..." hint, but the value preview shouldn't).
-        assert "'sk-lf-" not in text
+        assert "HERMES_LANGFUSE_PUBLIC_KEY (missing pk-lf- prefix)" in text
+        assert "'placeholder'" not in text
+        assert "sk-lf-real-secret-xyz" not in text
         # Never constructed the SDK client — short-circuited before that.
         assert _FakeLangfuse.instances == []
 
@@ -519,11 +516,9 @@ class TestPlaceholderKeyDetection:
         with caplog.at_level(logging.WARNING, logger=self.LOGGER_NAME):
             assert plugin._get_langfuse() is None
         text = caplog.text
-        assert "HERMES_LANGFUSE_SECRET_KEY" in text
-        assert "'test-key'" in text
-        assert "sk-lf-" in text
-        # The valid public value must NOT appear.
-        assert "'pk-lf-" not in text
+        assert "HERMES_LANGFUSE_SECRET_KEY (missing sk-lf- prefix)" in text
+        assert "test-key" not in text
+        assert "pk-lf-real-public-xyz" not in text
         assert _FakeLangfuse.instances == []
 
     def test_both_placeholders_one_warning_with_both_keys(self, monkeypatch, caplog):
@@ -580,7 +575,9 @@ class TestPlaceholderKeyDetection:
             for _ in range(3):
                 assert plugin._get_langfuse() is not None
         warnings = [r.getMessage() for r in caplog.records if r.name == self.LOGGER_NAME]
-        assert len(warnings) == 1 and "expected 'pk-lf-' prefix" in warnings[0], warnings
+        assert len(warnings) == 1, warnings
+        assert "HERMES_LANGFUSE_PUBLIC_KEY (missing pk-lf- prefix)" in warnings[0]
+        assert "HERMES_LANGFUSE_SECRET_KEY (missing sk-lf- prefix)" in warnings[0]
         assert "NOT be emitted" not in warnings[0]
         assert _FakeLangfuse.instances[0].kwargs["public_key"] == public
 

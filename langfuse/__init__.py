@@ -286,18 +286,15 @@ _INIT_FAILED = object()
 
 
 def _validate_langfuse_key(env_name: str, value: str, *, require_prefix: bool = True) -> Optional[str]:
-    """Log-ready error if ``value`` lacks the prefix for ``env_name`` (checked only when
-    ``require_prefix``) or is a leftover template; the preview
-    exposes placeholders without echoing a real secret pasted into the wrong var."""
+    """Describe prefix and template errors using only the variable name and a fixed reason."""
     expected = _LANGFUSE_KEY_PREFIXES.get(env_name, "")
     if not expected:
         return None
-    preview = "<empty>" if not value else repr(value) if len(value) <= 12 else repr(value[:6] + "...")
     if require_prefix and not value.startswith(expected):
-        return f"{env_name}={preview} (expected {expected!r} prefix)"
+        return f"{env_name} (missing {expected} prefix)"
     remainder = value.removeprefix(expected).lower()
     if remainder in _PLACEHOLDER_REMAINDERS or any(f in remainder for f in _PLACEHOLDER_FRAGMENTS):
-        return f"{env_name}={preview} (looks like a template value, not an issued key)"
+        return f"{env_name} (looks like a template value)"
     return None
 
 
