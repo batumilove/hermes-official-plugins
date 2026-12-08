@@ -454,6 +454,15 @@ class TestPlaceholderKeyDetection:
         ):
             monkeypatch.delenv(k, raising=False)
 
+    @staticmethod
+    def _assert_no_key_material(text, *values):
+        """A validation warning names the variable and a fixed reason only: neither the value
+        nor the preview the validator used to log (``repr(value)`` up to 12 characters, else
+        ``repr(value[:6] + "...")``) may appear in it."""
+        for value in values:
+            assert repr(value) not in text, text
+            assert repr(value[:6] + "...") not in text, text
+
     # -- helper unit tests (no SDK stub needed: these don't go through
     #    _get_langfuse, they exercise the pure-Python helpers directly) ------
 
@@ -579,7 +588,29 @@ class TestPlaceholderKeyDetection:
         assert "HERMES_LANGFUSE_PUBLIC_KEY (missing pk-lf- prefix)" in warnings[0]
         assert "HERMES_LANGFUSE_SECRET_KEY (missing sk-lf- prefix)" in warnings[0]
         assert "NOT be emitted" not in warnings[0]
+        self._assert_no_key_material(warnings[0], public, secret)
         assert _FakeLangfuse.instances[0].kwargs["public_key"] == public
+
+    @pytest.mark.parametrize(("public", "secret"), [
+        ("custom-public-key", "custom-secret-key"), ("ollama", "sk-..."),
+        ("sk-lf-1234abcd-12ab", "pk-lf-9f8e7d6c-5b4a"),  # swapped
+    ])
+    def test_cloud_wrong_prefix_refuses_without_logging_key_material(self, monkeypatch, caplog, public, secret):
+        """Langfuse Cloud only issues pk-lf-/sk-lf- keys, so a wrong prefix refuses to build the
+        client; the warning still carries just the variable names and the fixed reasons."""
+        self._clear_env(monkeypatch)
+        monkeypatch.setenv("HERMES_LANGFUSE_PUBLIC_KEY", public)
+        monkeypatch.setenv("HERMES_LANGFUSE_SECRET_KEY", secret)
+        plugin = self._fresh_plugin(monkeypatch)
+        with caplog.at_level(logging.WARNING, logger=self.LOGGER_NAME):
+            assert plugin._get_langfuse() is None
+        warnings = [r.getMessage() for r in caplog.records if r.name == self.LOGGER_NAME]
+        assert len(warnings) == 1, warnings
+        assert "traces will NOT be emitted" in warnings[0]
+        assert "HERMES_LANGFUSE_PUBLIC_KEY (missing pk-lf- prefix)" in warnings[0]
+        assert "HERMES_LANGFUSE_SECRET_KEY (missing sk-lf- prefix)" in warnings[0]
+        self._assert_no_key_material(warnings[0], public, secret)
+        assert _FakeLangfuse.instances == []
 
     def test_custom_endpoint_still_refuses_template_keys(self, monkeypatch, caplog):
         self._clear_env(monkeypatch)
