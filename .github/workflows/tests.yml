@@ -1,17 +1,21 @@
 name: tests
 
-# Every plugin in this repo, against current Hermes core, on Linux, macOS and Windows.
-# The nightly run catches a core change that breaks a plugin before a user does.
+# Every plugin in this repo, against a pinned Hermes core, on Linux, macOS and Windows.
+# This fork pins the core (HERMES_CORE_SHA below) so a run means the same thing on every push; bump
+# the pin when syncing with upstream. Upstream tracks core HEAD in its own nightly instead.
 on:
   push:
     branches: [main]
   pull_request:
-  schedule:
-    - cron: "17 7 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
+
+env:
+  # The core upstream's nightly (NousResearch/hermes-official-plugins run 48009711367) proved every
+  # plugin in this tree against, all three OSes green.
+  HERMES_CORE_SHA: d2a3cc6376da5e5363a1e83be98914aca9aebbe5
 
 jobs:
   discover:
@@ -48,6 +52,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: NousResearch/hermes-agent
+          ref: ${{ env.HERMES_CORE_SHA }}
           path: hermes-agent
       # Hermes core gates its runtime dependencies on python_version >= '3.14'.
       - uses: actions/setup-python@v5
@@ -65,6 +70,11 @@ jobs:
           python -m uv pip install --python "$pyexe" --override "$RUNNER_TEMP/core-overrides.txt" -e ./hermes-agent pytest pytest-asyncio
           deps=$(python -c 'import pathlib,sys,tomllib; p=pathlib.Path(sys.argv[1]); print("\n".join(tomllib.loads(p.read_text())["project"].get("dependencies", [])) if p.is_file() else "")' "pantheon/${{ matrix.plugin }}/pyproject.toml")
           if [ -n "$deps" ]; then printf '%s\n' "$deps" > "$RUNNER_TEMP/plugin-reqs.txt"; python -m uv pip install --python "$pyexe" --override "$RUNNER_TEMP/core-overrides.txt" -r "$RUNNER_TEMP/plugin-reqs.txt"; fi
+      # bubblewrap's integration tests run only where its namespace probe passes: the ubuntu-26.04 image does,
+      # 24.04 skips them. Its ripgrep cases need rg inside the sandbox, and the 26.04 image doesn't ship rg.
+      - name: Install ripgrep for the bubblewrap integration tests
+        if: runner.os == 'Linux' && matrix.plugin == 'bubblewrap'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ripgrep && rg --version
       - name: Validate the manifest against core
         shell: bash
         run: python -m hermes_cli.main plugins validate "pantheon/${{ matrix.plugin }}"
@@ -79,8 +89,9 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}/hermes-agent
         run: python -m pytest -q
       # A plugin can ship evals/ci.sh for checks beyond its unit suite (e.g. against a real vendor binary, offline).
+      # On Windows it runs in Git Bash, as on the other two.
       - name: Run the plugin's CI evals
-        if: runner.os != 'Windows' && hashFiles(format('pantheon/{0}/evals/ci.sh', matrix.plugin)) != ''
+        if: hashFiles(format('pantheon/{0}/evals/ci.sh', matrix.plugin)) != ''
         working-directory: pantheon/${{ matrix.plugin }}
         shell: bash
         env:

@@ -5,7 +5,8 @@
 * **Model routes**: a route editor built from ``hermes model``'s own pieces (the curses menus, the
   configured-provider inventory, the model picker with its selection guards, the reasoning picker).
   Each route is a name + description (what the agent reads), a provider or endpoint, a model and an
-  optional reasoning effort and speed tier, validated before it is saved.
+  optional reasoning effort, speed tier and Daybreak switch (where the account's Codex catalog lists
+  it), validated before it is saved.
 * **Profile routes**: a multi-select of your other profiles, an optional line about each, a default.
 
 Every write goes through ``store`` (core's ``atomic_config_write``). ``--show`` prints the current
@@ -15,6 +16,7 @@ setup and needs no terminal; interactive editing refuses to run without one.
 from __future__ import annotations
 
 import sys
+from pprint import pformat
 from typing import Any, Mapping, Optional
 
 from . import store
@@ -37,10 +39,23 @@ def setup_parser(parser) -> None:
         description="Pick how delegate_task routes subagents (Default, Model routes, Profile routes) "
                     "and edit the routes. Changes apply to new sessions.")
     config.add_argument("--show", action="store_true", help="Print the current mode and routes, then exit")
+    preset = sub.add_parser("preset", help="Manage named model-route presets")
+    commands = preset.add_subparsers(dest="preset_command", metavar="<command>")
+    save = commands.add_parser("save", help="Save the current model routes as a preset")
+    save.add_argument("name", metavar="NAME")
+    save.add_argument("--force", action="store_true", help="Overwrite an existing preset")
+    commands.add_parser("list", help="List presets and mark the active one")
+    for command in ("show", "use", "delete"):
+        commands.add_parser(command, help=f"{command.capitalize()} a preset").add_argument("name", metavar="NAME")
+    rename = commands.add_parser("rename", help="Rename a preset")
+    rename.add_argument("name", metavar="OLD")
+    rename.add_argument("new_name", metavar="NEW")
     parser.set_defaults(func=handle)
 
 
 def handle(args) -> int:
+    if getattr(args, "delegation_command", None) == "preset":
+        return _handle_preset(args)
     if getattr(args, "delegation_command", None) != "config":
         print("usage: hermes delegation config [--show]")
         return 0
@@ -53,6 +68,43 @@ def handle(args) -> int:
     try:
         run()
     except RuntimeError as exc:  # store refused the write (managed install, unreadable config)
+        print(f"✗ {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _handle_preset(args) -> int:
+    command = getattr(args, "preset_command", None)
+    if not command:
+        print("usage: hermes delegation preset {save,list,show,use,rename,delete} ...", file=sys.stderr)
+        return 1
+    try:
+        if command == "list":
+            section = store.delegation_section()
+            names = store.list_presets(section)
+            active = store.active_preset(section)
+            if not names:
+                print("No presets saved. Use `hermes delegation preset save NAME` to create one.")
+            for name in names:
+                print(f"{name}{' (active)' if name == active else ''}")
+        elif command == "show":
+            from hermes_cli.config import redact_config_value
+            preset = store.get_preset(store.delegation_section(), args.name)
+            print(f"Preset {args.name}:\n{pformat(redact_config_value(preset), sort_dicts=False)}")
+        elif command == "save":
+            store.save_preset(args.name, overwrite=args.force)
+            print(f"Saved preset {args.name!r}.")
+        elif command == "use":
+            store.use_preset(args.name)
+            print(f"Using preset {args.name!r}; delegation mode is Model routes (model_map). "
+                  "New sessions pick this up.")
+        elif command == "rename":
+            store.rename_preset(args.name, args.new_name)
+            print(f"Renamed preset {args.name!r} to {args.new_name!r}.")
+        elif command == "delete":
+            store.delete_preset(args.name)
+            print(f"Deleted preset {args.name!r}.")
+    except (ValueError, RuntimeError, OSError) as exc:
         print(f"✗ {exc}", file=sys.stderr)
         return 1
     return 0
@@ -226,6 +278,7 @@ def _edit_route(existing: Mapping[str, Any], others: list[dict[str, Any]]) -> Op
             route[key] = value
     _pick_effort(route, _text(existing.get("reasoning_effort")))
     _pick_tier(route, _text(existing.get("service_tier")))
+    _pick_daybreak(route, existing.get("daybreak") is True)
     problems = store.validate_route(route, others)
     if problems:
         for problem in problems:
@@ -300,6 +353,18 @@ def _pick_tier(route: dict[str, Any], current: str) -> None:
     word = current if idx < 0 else ("" if idx == 0 else offered[idx - 1])
     if word in offered:
         route["service_tier"] = word
+
+
+def _pick_daybreak(route: dict[str, Any], current: bool) -> None:
+    """Offer Daybreak only where this account's Codex catalog lists it for the route's model."""
+    if not store.offered_daybreak(route):
+        if current:
+            print("  Daybreak is not offered for this route's model; dropped daybreak.")
+        return
+    idx = _radio("Daybreak for this route (OpenAI trusted access, reduced guardrails):", ["Off", "On"],
+                 selected=1 if current else 0)
+    if (current if idx < 0 else idx == 1):
+        route["daybreak"] = True
 
 
 # --- profile routes ---------------------------------------------------------------------------
