@@ -17,8 +17,10 @@ import json
 import logging
 import os
 import re
+import socket
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -52,6 +54,9 @@ class TraceState:
     last_updated_at: float = field(default_factory=time.time)
     # propagate_attributes() kwargs the root was opened with, re-applied to every child.
     propagated: dict[str, Any] = field(default_factory=dict)
+    # Deployment labels (``_deployment_labels``) stamped on every child observation too:
+    # propagate_attributes() covers session/tags/user, not observation metadata.
+    labels: dict[str, str] = field(default_factory=dict)
     receipt: Any = None
 
 
@@ -65,7 +70,7 @@ _MAX_TRACE_STATE = 256
 # profile opts in (``_end_user_attribution``). Only the turn-scoped pre_llm_call hook carries
 # ``sender_id``; the root trace opens later, on pre_api_request. A subagent
 # has no sender of its own, so it inherits the user of the turn that spawned it. Both maps are bounded
-# like the trace state and guarded by ``_STATE_LOCK``.
+# like the trace state, guarded by ``_STATE_LOCK``, and keyed per profile (``_profile_attribution_key``).
 _SENDER_BY_TURN: OrderedDict[str, str] = OrderedDict()
 _USER_BY_CHILD_SESSION: OrderedDict[str, str] = OrderedDict()
 _LANGFUSE_CLIENT = None
@@ -76,6 +81,8 @@ _LANGFUSE_CLIENT_BY_HOME: dict[str, Any] = {}
 # Separate from _STATE_LOCK (hot path) so the two never nest; serializes the
 # first client build so racing callers can't each construct a client.
 _LANGFUSE_CLIENT_LOCK = threading.Lock()
+# Clients already shut down. Weak references: an id() could be reused by a later client.
+_SHUT_DOWN_CLIENTS: "weakref.WeakSet[Any]" = weakref.WeakSet()
 # The registering PluginContext: the public seam for the served profile and the running cron job.
 _PLUGIN_CTX: Any = None
 _RECEIPT_RUNTIME: Any = None
@@ -136,6 +143,18 @@ def _secret(name: str) -> str:
     return (get_secret(name) or "").strip()
 
 
+# Langfuse's own rule for an environment name; anything else is rejected server-side.
+_LANGFUSE_ENVIRONMENT_RE = re.compile(r"^(?!langfuse)[a-z0-9_-]{1,40}$")
+
+
+def _default_environment() -> str:
+    """The served profile's name as the Langfuse environment, so a multiplexed gateway's profiles no
+    longer all land in ``default``. Read at client build, which is per profile home. ``""`` (Langfuse's
+    ``default``) for an unrecognized ``custom`` home or a name Langfuse would reject."""
+    name = _PLUGIN_CTX.profile_name if _PLUGIN_CTX is not None else ""
+    return name if name != "custom" and _LANGFUSE_ENVIRONMENT_RE.fullmatch(name) else ""
+
+
 def _debug(message: str) -> None:
     if _env("HERMES_LANGFUSE_DEBUG").lower() in {"1", "true", "yes", "on"}:
         logger.info("Langfuse tracing: %s", message)
@@ -148,6 +167,24 @@ def _failsafe(label: str):
         yield
     except Exception as exc:  # pragma: no cover - fail-open
         _debug(f"{label} failed: {exc}")
+
+
+# Off unless the profile opts in: the machine's hostname then goes to Langfuse with every trace.
+_HOST_LABEL_SETTING = "host_label"
+
+
+def _deployment_labels() -> dict[str, str]:
+    """Flat ``service`` metadata, plus ``host`` when the served profile set ``host_label: true``.
+
+    Langfuse keeps ``metadata`` as a flat ``Map(String,String)``, and only those keys can be filtered
+    or grouped on in the UI and the Metrics API; the OTel resource's ``service.name`` stays inside
+    ``resourceAttributes``. ``service`` is that same resource name. Read per turn: ``ctx.get_config``
+    resolves the served profile's config.yaml under multiplexing.
+    """
+    labels = {"service": _env("OTEL_SERVICE_NAME") or "hermes-agent"}
+    if _PLUGIN_CTX is not None and _PLUGIN_CTX.get_config(_HOST_LABEL_SETTING, False) is True:
+        labels["host"] = socket.gethostname()
+    return labels
 
 
 _CAPTURE_MODES = ("metadata", "sanitized", "full")
@@ -360,8 +397,10 @@ def _build_client() -> Optional[Langfuse]:
         )
 
     kwargs: dict[str, Any] = {"public_key": public_key, "secret_key": secret_key}
-    for key, name, default in (("base_url", "BASE_URL", "https://cloud.langfuse.com"), ("environment", "ENV", ""),
-                               ("release", "RELEASE", "")):
+    # Any explicit environment, the SDK's own LANGFUSE_TRACING_ENVIRONMENT included, beats the profile default.
+    environment = _secret("LANGFUSE_TRACING_ENVIRONMENT") or _default_environment()
+    for key, name, default in (("base_url", "BASE_URL", "https://cloud.langfuse.com"),
+                               ("environment", "ENV", environment), ("release", "RELEASE", "")):
         value = _secret(f"HERMES_LANGFUSE_{name}") or _secret(f"LANGFUSE_{name}") or default
         if value:
             kwargs[key] = value
@@ -389,17 +428,38 @@ def _build_client() -> Optional[Langfuse]:
             os.environ.pop("OTEL_SERVICE_NAME", None)
 
 
+def _profile_state_prefix() -> str:
+    """Namespace live trace state by the same home as the cached SDK client."""
+    from hermes_constants import hermes_home_key
+    return f"profile:{hermes_home_key()}:"
+
+
+def _exported_key(task_key: str) -> str:
+    """``task_key`` without the in-process profile namespace, for anything sent to
+    Langfuse: the namespace is the profile's home path, which must not leave the machine."""
+    prefix = _profile_state_prefix()
+    return task_key[len(prefix):] if task_key.startswith(prefix) else task_key
+
+
 def _trace_key(task_id: str, session_id: str, *, turn_id: str = "", api_request_id: str = "") -> str:
     """In-process trace scope key for one agent turn. ``turn_id`` wins over
     ``api_request_id`` so the turn-level post_llm_call hook (no api_request_id)
     resolves to the same key as request-level hooks; a bare ``task_id`` is the
     legacy shape from before turn/request scoping."""
+    prefix = _profile_state_prefix()
     scope = f"task:{task_id}" if task_id else f"session:{session_id}" if session_id else f"thread:{threading.get_ident()}"
     if turn_id:
-        return f"{scope}:turn:{turn_id}"
+        return f"{prefix}{scope}:turn:{turn_id}"
     if api_request_id:
-        return f"{scope}:api:{api_request_id}"
-    return task_id or scope
+        return f"{prefix}{scope}:api:{api_request_id}"
+    return prefix + (task_id or scope)
+
+
+def _profile_attribution_key(key: str) -> str:
+    """Namespace a turn or child-session id by the active profile for the sender maps. Under a
+    multiplexed gateway two profiles can reuse a turn or child-session id, and an unscoped key would
+    hand one profile's sender to the other profile's trace (even one that never opted in)."""
+    return f"{_profile_state_prefix()}{key}"
 
 
 def _remember_locked(mapping: OrderedDict, key: str, value: str) -> None:
@@ -413,17 +473,19 @@ def _remember_locked(mapping: OrderedDict, key: str, value: str) -> None:
 def _turn_user_locked(turn_id: str, session_id: str) -> str:
     """Caller holds ``_STATE_LOCK``. The messaging user behind a turn: its own sender, else the user
     inherited by a subagent session, else ``""`` (cron, CLI, API-server and other senderless turns)."""
-    return (_SENDER_BY_TURN.get(turn_id, "") if turn_id else "") or _USER_BY_CHILD_SESSION.get(str(session_id), "")
+    return ((_SENDER_BY_TURN.get(_profile_attribution_key(turn_id), "") if turn_id else "")
+            or _USER_BY_CHILD_SESSION.get(_profile_attribution_key(str(session_id)), ""))
 
 
 def _state_for_turn(turn_id: str) -> Optional[TraceState]:
     """Live trace state for a turn id alone (caller holds ``_STATE_LOCK``). Subagent
     hooks carry ``parent_turn_id`` but no ``task_id``, so rebuilding the key would
-    miss; match on the unique ``:turn:<id>`` suffix instead."""
+    miss; match on the ``:turn:<id>`` suffix within the current profile instead."""
     if not turn_id:
         return None
-    suffix = f":turn:{turn_id}"
-    return next((state for key, state in _TRACE_STATE.items() if key.endswith(suffix)), None)
+    prefix, suffix = _profile_state_prefix(), f":turn:{turn_id}"
+    return next((state for key, state in _TRACE_STATE.items()
+                 if (key.startswith(prefix) or not key.startswith("profile:")) and key.endswith(suffix)), None)
 
 
 def _truncate_text(value: str, max_chars: int) -> Any:
@@ -513,9 +575,24 @@ def _resolve_max_depth(configured_depth: str) -> int:
         return 4
 
 
+@functools.lru_cache(maxsize=8)
+def _resolve_max_chars(configured_chars: str) -> int:
+    """Parse ``HERMES_LANGFUSE_MAX_CHARS`` like ``_resolve_max_depth``: an invalid value warns ONCE
+    per distinct value and falls back to 12000 instead of raising on every captured payload."""
+    try:
+        max_chars = int(configured_chars)
+        if max_chars < 0:
+            raise ValueError
+        return max_chars
+    except ValueError:
+        logger.warning("Invalid HERMES_LANGFUSE_MAX_CHARS=%r; use a non-negative integer. Falling back to 12000.", configured_chars)
+        return 12000
+
+
 def _safe_value(value: Any, *, max_chars: Optional[int] = None, depth: int = 0,
                 parse_json_strings: bool = False, max_depth: Optional[int] = None) -> Any:
-    max_chars = max_chars if max_chars is not None else int(_env("HERMES_LANGFUSE_MAX_CHARS", "12000") or "12000")
+    if max_chars is None:
+        max_chars = _resolve_max_chars(_env("HERMES_LANGFUSE_MAX_CHARS", "12000") or "12000")
     if max_depth is None:
         max_depth = _resolve_max_depth(_env("HERMES_LANGFUSE_MAX_DEPTH", "4") or "4")
     if depth > max_depth:
@@ -536,8 +613,10 @@ def _safe_value(value: Any, *, max_chars: Optional[int] = None, depth: int = 0,
         # '"access_token": "<opaque>"' is masked, the bare value is not.
         from agent.redact import is_secret_field_name
         mask = _capture_mode() == "sanitized"
-        # Any scalar but bool/None: {"password": 123456} parses to an int.
-        return {str(k): "[REDACTED]" if mask and isinstance(v, (str, int, float)) and not isinstance(v, bool)
+        # Mask the whole value under a secret field name, not just scalars: {"password": 123456}
+        # parses to an int, and a list/dict under "credentials" or "token" has no secret-named
+        # keys inside it for the recursive pass to catch. Only None/bool/"" carry no secret.
+        return {str(k): "[REDACTED]" if mask and v is not None and not isinstance(v, bool)
                 and v != "" and is_secret_field_name(k) else recurse(v, depth + 1)
                 for k, v in list(value.items())[:50]}
     if isinstance(value, (list, tuple, set)):
@@ -611,10 +690,28 @@ def _serialize_assistant_message(message: Any) -> dict[str, Any]:
     reasoning = next((getattr(message, attr, None) for attr in ("reasoning", "reasoning_content", "reasoning_details")
                       if getattr(message, attr, None) is not None), None)
     return {
+        # Normalized provider responses may omit role; this hook always represents the assistant.
+        "role": "assistant",
         "content": _capture_content(getattr(message, "content", None)),
         "reasoning": None if reasoning is None else _capture_content(reasoning),
         "tool_calls": [_serialize_tool_call(tc) for tc in getattr(message, "tool_calls", None) or ()],
     }
+
+
+def _pricing_key(base_url: str) -> str:
+    """The key core's own pricing lookup sends to *base_url* (``""`` when it sends none).
+
+    Hermes prices a custom endpoint from its ``/models`` list. A keyed endpoint (LiteLLM, vLLM with
+    ``--api-key``) answers that list with 401 without the key, so a keyless lookup logs a rejected
+    request there each time the cached list is cold, and the generation gets no cost. Core gives the
+    key only for the configured main endpoint, none beside a live credential source, and none when
+    config cannot be read. A core without ``main_endpoint_pricing_key`` prices without a key, as before.
+    """
+    try:
+        from agent.aux_accounting import main_endpoint_pricing_key
+    except ImportError:
+        return ""
+    return main_endpoint_pricing_key(base_url) or ""
 
 
 def _canonical_usage_and_cost(canonical: Any, *, provider: str, model: str,
@@ -623,6 +720,12 @@ def _canonical_usage_and_cost(canonical: Any, *, provider: str, model: str,
     buckets = _usage_buckets(lambda attr: getattr(canonical, attr))
     usage_details: dict[str, int] = {key: tokens for key, tokens in buckets.items() if tokens or key in ("input", "output")}
     cost_details: dict[str, float] = {}
+    # Pricing reads config; a down config backend raises ConfigBackendUnavailable, a SystemExit on
+    # purpose. Pricing is optional, so it must not abort the export of the generation.
+    try:
+        from hermes_cli.config_backend import ConfigBackendUnavailable as backend_down
+    except ImportError:  # core without a config backend
+        backend_down = Exception
     try:
         from agent.usage_pricing import estimate_usage_cost, resolve_billing_route
 
@@ -631,8 +734,9 @@ def _canonical_usage_and_cost(canonical: Any, *, provider: str, model: str,
         route = resolve_billing_route(model, provider=provider, base_url=base_url)
         if getattr(route, "billing_mode", "") == "subscription_included":
             return usage_details, cost_details
-        cost = estimate_usage_cost(model, canonical, provider=provider, base_url=base_url, api_key="")
-    except Exception as exc:  # pragma: no cover - fail-open
+        api_key = _pricing_key(base_url)
+        cost = estimate_usage_cost(model, canonical, provider=provider, base_url=base_url, api_key=api_key)
+    except (Exception, backend_down) as exc:  # fail-open
         _debug(f"usage pricing failed: {exc}")
         return usage_details, cost_details
 
@@ -653,7 +757,8 @@ def _canonical_usage_and_cost(canonical: Any, *, provider: str, model: str,
 
         from agent.usage_pricing import get_pricing_entry
 
-        entry = get_pricing_entry(model, provider=provider, base_url=base_url)
+        entry = (get_pricing_entry(model, provider=provider, base_url=base_url, api_key=api_key) if api_key
+                 else get_pricing_entry(model, provider=provider, base_url=base_url))
         # Above the context tier, estimate_usage_cost bills the WHOLE request at the
         # *_above rates; use them here too or the breakdown disagrees with "total".
         above = bool(entry) and entry.tier_threshold_tokens is not None and canonical.prompt_tokens > entry.tier_threshold_tokens
@@ -663,7 +768,7 @@ def _canonical_usage_and_cost(canonical: Any, *, provider: str, model: str,
             tokens = buckets[key]
             if rate is not None and tokens:
                 cost_details[key] = float(Decimal(tokens) * rate / Decimal(1000000))
-    except Exception:  # pragma: no cover - canonical total remains usable
+    except (Exception, backend_down):  # pragma: no cover - canonical total remains usable
         pass
 
     return usage_details, cost_details
@@ -723,10 +828,11 @@ def _start_root_trace(task_key: str, *, task_id: str, session_id: str, platform:
     # be joined back to the card without guessing from session names. Omitted outside kanban.
     kanban = {k: v for k, v in (("kanban_task_id", _env("HERMES_KANBAN_TASK")),
                                 ("kanban_run_id", _env("HERMES_KANBAN_RUN_ID"))) if v}
+    labels = _deployment_labels()
     metadata = {
         "source": "hermes", "task_id": task_id, "turn_id": turn_id, "api_request_id": api_request_id,
         "platform": platform, "provider": provider, "model": model, "api_mode": api_mode,
-        "capture_mode": _capture_mode(), "profile": profile, "hermes_receipt_root": True, **kanban,
+        "capture_mode": _capture_mode(), "profile": profile, "hermes_receipt_root": True, **kanban, **labels,
     }
     # session_id must be in trace_context for Langfuse session grouping.
     trace_ctx: dict[str, Any] = {"trace_id": trace_id, **({"session_id": session_id} if session_id else {})}
@@ -740,13 +846,14 @@ def _start_root_trace(task_key: str, *, task_id: str, session_id: str, platform:
                                         input=trace_input, metadata=metadata)
 
     root_span = None
-    propagated = {"session_id": session_id or task_key, "trace_name": "Hermes turn", "tags": _trace_tags(platform)}
+    propagated = {"session_id": session_id or _exported_key(task_key), "trace_name": "Hermes turn", "tags": _trace_tags(platform)}
     # Langfuse userId is the end user (hermes-agent#44639): the platform's own sender id, verbatim, so
     # the Users view matches what the chat shows. The profile stays in metadata (hermes-agent#26455).
     if user_id:
         propagated["user_id"] = user_id
-    if profile or kanban:
-        propagated["metadata"] = {**({"profile": profile} if profile else {}), **kanban}
+    # The labels ride in the propagated metadata too; _start_child_observation stamps them on each
+    # child, since propagate_attributes() only covers session/tags/user.
+    propagated["metadata"] = {**({"profile": profile} if profile else {}), **kanban, **labels}
     if propagate_attributes is not None:
         try:
             with propagate_attributes(**propagated):
@@ -762,7 +869,7 @@ def _start_root_trace(task_key: str, *, task_id: str, session_id: str, platform:
         root_span.set_trace_io(input=trace_input)
 
     _debug(f"started trace {trace_id} for {task_key}")
-    state = TraceState(trace_id=trace_id, root_span=root_span, propagated=propagated)
+    state = TraceState(trace_id=trace_id, root_span=root_span, propagated=propagated, labels=labels)
     # The runtime keeps the original Receipt after trace teardown. YAML opt-in
     # is served-profile scoped; no worker, transport or backend acceptance implied.
     try:
@@ -810,7 +917,7 @@ def _start_child_observation(state: TraceState, *, name: str, as_type: str, inpu
     with propagate_attributes(**state.propagated) if propagate_attributes and state.propagated \
             else contextlib.nullcontext():
         return state.root_span.start_observation(name=name, as_type=as_type, input=input_value,
-                                                 metadata=metadata or {}, model=model,
+                                                 metadata={**state.labels, **(metadata or {})}, model=model,
                                                  model_parameters=model_parameters)
 
 
@@ -888,7 +995,7 @@ def _finish_trace(task_key: str, *, output: Any = None, receipt_reason: str = "n
         state = _TRACE_STATE.pop(task_key, None) if client is not None else None
         _, marker, turn_id = task_key.rpartition(":turn:")
         if marker:
-            _SENDER_BY_TURN.pop(turn_id, None)
+            _SENDER_BY_TURN.pop(_profile_attribution_key(turn_id), None)
     if state is None:
         return
 
@@ -970,7 +1077,7 @@ def on_pre_llm_call(*, task_id: str = "", session_id: str = "", platform: str = 
         # It is still the only hook that names the sender: keep it for this turn's root trace.
         if sender and turn_id:
             with _STATE_LOCK:
-                _remember_locked(_SENDER_BY_TURN, str(turn_id), sender)
+                _remember_locked(_SENDER_BY_TURN, _profile_attribution_key(str(turn_id)), sender)
         return
     client, task_key = _client_and_key(task_id, session_id, turn_id, api_request_id)
     if client is None:
@@ -1093,9 +1200,9 @@ def on_post_llm_call(*, task_id: str = "", session_id: str = "", provider: str =
     if assistant_message is not None:
         output = _serialize_assistant_message(assistant_message)
     elif assistant_response is not None:
-        output = {"content": _capture_content(assistant_response), "reasoning": None, "tool_calls": []}
+        output = {"role": "assistant", "content": _capture_content(assistant_response), "reasoning": None, "tool_calls": []}
     else:
-        output = {"content": f"[{assistant_content_chars} chars]" if assistant_content_chars else None, "reasoning": None,
+        output = {"role": "assistant", "content": f"[{assistant_content_chars} chars]" if assistant_content_chars else None, "reasoning": None,
                   "tool_calls": [{"id": f"tc_{i}"} for i in range(assistant_tool_call_count or 0)]}
 
     if output.get("tool_calls"):
@@ -1231,11 +1338,21 @@ def on_session_finalize(*, session_id: str = "", reason: str = "", **_: Any) -> 
     if client is None or client is _INIT_FAILED or not hasattr(client, "flush"):
         return
 
-    # This session's traces (all, when no session_id). Keys carry the session as
+    # This profile's session traces (all in the profile, when no session_id). Keys carry the session as
     # "session:<id>" or "task:<id>" (gateway: task_id == session_id) or bare legacy id.
+    profile_prefix = _profile_state_prefix()
     fragments = (f"session:{session_id}", f"task:{session_id}")
     with _STATE_LOCK:
-        keys = [k for k in _TRACE_STATE if not session_id or k == session_id or any(f in k for f in fragments)]
+        keys = []
+        for key in _TRACE_STATE:
+            if key.startswith(profile_prefix):
+                scope = key[len(profile_prefix):]
+            elif not key.startswith("profile:"):
+                scope = key  # Preserve unscoped legacy state.
+            else:
+                continue
+            if not session_id or scope == session_id or any(f in scope for f in fragments):
+                keys.append(key)
     for key in keys:
         _finish_trace(key, receipt_reason="shutdown" if reason == "shutdown" else "error")
 
@@ -1250,8 +1367,15 @@ def on_session_finalize(*, session_id: str = "", reason: str = "", **_: Any) -> 
     # cached client must keep exporting). Doing it while modules are intact keeps
     # the SDK's atexit handler off torn-down opentelemetry globals (TypeError on quit).
     if callable(getattr(client, "shutdown", None)):
-        with _failsafe("langfuse shutdown"):
-            client.shutdown()
+        with _STATE_LOCK:
+            live = any(key.startswith(profile_prefix) or not key.startswith("profile:")
+                       for key in _TRACE_STATE)
+            should_shutdown = not live and client not in _SHUT_DOWN_CLIENTS
+            if should_shutdown:
+                _SHUT_DOWN_CLIENTS.add(client)
+        if should_shutdown:
+            with _failsafe("langfuse shutdown"):
+                client.shutdown()
 
 
 def on_subagent_start(*, parent_turn_id: str = "", parent_subagent_id: Any = None,
@@ -1269,7 +1393,8 @@ def on_subagent_start(*, parent_turn_id: str = "", parent_subagent_id: Any = Non
                     **({"parent_subagent_id": parent_subagent_id} if parent_subagent_id else {})}
         # A subagent has no sender of its own: its traces belong to the user whose turn spawned it.
         if state.propagated.get("user_id"):
-            _remember_locked(_USER_BY_CHILD_SESSION, str(child_session_id), state.propagated["user_id"])
+            _remember_locked(_USER_BY_CHILD_SESSION, _profile_attribution_key(str(child_session_id)),
+                             state.propagated["user_id"])
         state.subagents[str(child_session_id)] = _start_child_observation(
             state, name=f"Subagent: {child_role or 'delegate'}", as_type="span",
             input_value=_capture_content(child_goal), metadata=metadata)
@@ -1282,7 +1407,7 @@ def on_subagent_stop(*, parent_turn_id: str = "", child_session_id: Any = None, 
         return
 
     with _STATE_LOCK:
-        _USER_BY_CHILD_SESSION.pop(str(child_session_id), None)
+        _USER_BY_CHILD_SESSION.pop(_profile_attribution_key(str(child_session_id)), None)
         state = _state_for_turn(parent_turn_id)
         if state is None:
             return

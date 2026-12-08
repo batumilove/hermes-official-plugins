@@ -8,23 +8,28 @@ channels_list. Client config: {"mcpServers": {"hermes": {"command": "hermes", "a
 
 Formerly ``mcp_serve.py`` in hermes-agent core (``hermes mcp serve``); the tool names, schemas and
 descriptions are unchanged. ``--tools`` (see :mod:`.hermes_tools`) also exposes a curated slice of
-Hermes' own tool surface.
+Hermes' own tool surface; ``--tools-only`` serves that slice alone, with no messaging bridge.
 """
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import logging
 import os
 import re
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
+
+from typing_extensions import NotRequired, TypedDict
 
 logger = logging.getLogger("hermes.mcp_serve")
 
@@ -315,6 +320,40 @@ class EventBridge:
         self._db_version = _StateDbVersion()
         self._state_db_version: Optional[int] = None  # skip polling work when state.db is unchanged
         self._cached_sessions_index: dict = {}
+        self._baselined = False  # prime() ran: history up to launch is marked seen
+        self._stopped = False  # stop() is final: nothing restarts the poller afterwards
+        self._auto_start = False  # armed by run_mcp_server: the first events call starts the poll thread
+        self._start_lock = threading.Lock()
+
+    def prime(self) -> None:
+        """Baseline at launch WITHOUT starting the poll thread. Messages that arrive after launch stay deliverable:
+        the thread, when ensure_started() launches it on first use, delivers everything newer than this baseline."""
+        if not self._baselined:
+            self._establish_baseline()
+            self._baselined = True
+
+    def ensure_started(self) -> None:
+        """Start the poll thread on first events_poll / events_wait. Idempotent and thread-safe; a no-op after stop().
+
+        The poller is not started at launch: one MCP server per agent session each ran a 200 ms state.db poll whose
+        open tick re-reads every indexed transcript, and with a busy gateway the data_version gate is open almost
+        every tick (measured ~25k pread/s per idle bridge)."""
+        if not self._auto_start or self._running or self._stopped:
+            return
+        with self._start_lock:
+            if not self._running and not self._stopped:
+                self.prime()
+                # One poll on the caller's thread first, so this very call already sees messages that arrived after
+                # launch (otherwise the first events_poll answers "nothing" until the thread's first tick).
+                db = _get_session_db()
+                if db:
+                    try:
+                        self._poll_once(db)
+                    except Exception as e:
+                        logger.debug("EventBridge first-use poll error: %s", e)
+                    finally:
+                        _close_quietly(db, "first-use")
+                self.start()
 
     def start(self):
         """Start the background polling thread."""
@@ -324,8 +363,8 @@ class EventBridge:
         # messages as events; sessions appearing later default to last_seen=0.0
         # in _poll_once, so new-conversation delivery is preserved.
         # Unit tests that drive _poll_once directly bypass start() and still observe first-poll delivery.
-        # See #13414.
-        self._establish_baseline()
+        # See #13414. prime() at launch already baselined; never re-baseline (that would drop post-launch messages).
+        self.prime()
         self._running = True
         self._thread = threading.Thread(target=self._poll_loop, daemon=True)
         self._thread.start()
@@ -333,6 +372,7 @@ class EventBridge:
 
     def stop(self):
         """Stop the background polling thread and wake any waiters."""
+        self._stopped = True
         self._running = False
         self._new_event.set()
         if self._thread:
@@ -354,13 +394,16 @@ class EventBridge:
         """Block until a matching event arrives or timeout expires."""
         deadline = time.monotonic() + (timeout_ms / 1000.0)
         while time.monotonic() < deadline:
+            # Clear BEFORE the queue check. An enqueue between the check and the clear would
+            # otherwise set the Event that clear() immediately erases, and this waiter would
+            # sleep through the wakeup with the event already queued (lost wakeup).
+            self._new_event.clear()
             found = self._matching(after_cursor, session_key, 1)
             if found:
                 return found[0]
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            self._new_event.clear()
             self._new_event.wait(timeout=min(remaining, POLL_INTERVAL))
         return None
 
@@ -494,6 +537,80 @@ def _platform_matches(wanted: Optional[str], actual: str) -> bool:
     return not wanted or actual.lower() == wanted.lower()
 
 
+_MAX_ATTACHMENTS = 4
+_MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024
+_ATTACHMENT_FILENAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+_WINDOWS_DEVICE_NAME = re.compile(r"(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])\Z", re.IGNORECASE)
+
+
+class SendAttachment(TypedDict):
+    filename: str
+    data: str
+    mime_type: NotRequired[str]
+
+
+def _decode_send_attachments(attachments: Optional[list[SendAttachment]]) -> list[tuple[str, bytes]]:
+    """Validate all attachments before staging files or sending a message."""
+    if attachments is None:
+        return []
+    if not isinstance(attachments, list) or len(attachments) > _MAX_ATTACHMENTS:
+        raise ValueError("attachments must be a list of at most 4 files")
+    files = []
+    remaining = _MAX_ATTACHMENT_BYTES
+    for item in attachments:
+        if not isinstance(item, dict) or set(item) - {"filename", "data", "mime_type"}:
+            raise ValueError("Each attachment requires filename and data. mime_type is optional.")
+        filename, encoded = item.get("filename"), item.get("data")
+        if (not isinstance(filename, str) or not _ATTACHMENT_FILENAME.fullmatch(filename)
+                or filename.endswith(".") or _WINDOWS_DEVICE_NAME.fullmatch(filename.split(".", 1)[0])):
+            raise ValueError("Invalid attachment filename. Use letters, digits, dots, underscores, or hyphens.")
+        mime = item.get("mime_type")
+        if mime is not None and (not isinstance(mime, str) or len(mime) > 127 or
+                                 not re.fullmatch(r"[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+", mime)):
+            raise ValueError("Invalid attachment mime_type")
+        if not isinstance(encoded, str) or not encoded:
+            raise ValueError("Attachment data must be nonempty Base64")
+        # Bound the encoded length before allocating the decoded buffer.
+        if len(encoded) > 4 * ((remaining + 2) // 3):
+            raise ValueError("Attachments exceed 8 MiB decoded total")
+        try:
+            decoded = base64.b64decode(encoded, validate=True)
+        except (ValueError, binascii.Error):
+            raise ValueError("Invalid attachment Base64") from None
+        if not decoded:
+            raise ValueError("Attachment must not be empty")
+        if len(decoded) > remaining:
+            raise ValueError("Attachments exceed 8 MiB decoded total")
+        remaining -= len(decoded)
+        files.append((filename, decoded))
+    return files
+
+
+def _send_with_attachments(sender, target: str, message: str, files: list[tuple[str, bytes]]) -> str:
+    if not files:
+        return sender({"action": "send", "target": target, "message": message})
+    # The native sender applies platform limits and media delivery policy.
+    cache = _hermes_home() / "cache"
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="mcp-send-", dir=cache) as temp:
+        paths = []
+        for index, (filename, data) in enumerate(files):
+            folder = Path(temp) / str(index)
+            folder.mkdir(mode=0o700)
+            path = folder / filename
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+            with os.fdopen(os.open(path, flags, 0o600), "wb") as handle:
+                handle.write(data)
+            paths.append(path)
+        # Quote paths for profile directories that contain spaces. Refuse paths
+        # that cannot be represented as a single MEDIA directive.
+        if any(any(char in str(path) for char in '\"\n\r') for path in paths):
+            raise ValueError("Cannot represent the attachment path as a MEDIA directive")
+        tags = "\n".join(f'MEDIA:"{path}"' for path in paths)
+        return sender({"action": "send", "target": target,
+                       "message": f"{tags}\n\n{message}" if message else tags})
+
+
 class _ToolHandlers:
     """The MCP tool handlers; each method named in _TOOL_NAMES is registered as one tool.
 
@@ -617,6 +734,7 @@ class _ToolHandlers:
         """
         after_cursor = _coerce_int(after_cursor, default=0, minimum=0, maximum=10**18)
         limit = _coerce_int(limit, default=20, minimum=1, maximum=200)
+        self.bridge.ensure_started()
         result = self.bridge.poll_events(after_cursor=after_cursor, session_key=session_key, limit=limit)
         return json.dumps(result, indent=2)
 
@@ -633,10 +751,12 @@ class _ToolHandlers:
         """
         after_cursor = _coerce_int(after_cursor, default=0, minimum=0, maximum=10**18)
         timeout_ms = _coerce_int(timeout_ms, default=30000, minimum=0, maximum=300000)  # cap 5 min
+        self.bridge.ensure_started()
         event = self.bridge.wait_for_event(after_cursor=after_cursor, session_key=session_key, timeout_ms=timeout_ms)
         return json.dumps({"event": event} if event else {"event": None, "reason": "timeout"}, indent=2)
 
-    def messages_send(self, target: str, message: str) -> str:
+    def messages_send(self, target: str, message: str,
+                      attachments: Optional[list[SendAttachment]] = None) -> str:
         """Send a message to a platform conversation.
 
         The target format is "platform:chat_id" — same format used by the
@@ -650,15 +770,29 @@ class _ToolHandlers:
 
         Args:
             target: Platform target in "platform:identifier" format
-            message: The message text to send
+            message: The message text. Use an empty string to send only attachments.
+            attachments: Up to 4 files with filename, Base64 data, and optional mime_type.
+                The total decoded size must not exceed 8 MiB. Do not use data URIs.
         """
-        if not target or not message:
-            return json.dumps({"error": "Both target and message are required"})
+        if not target or (not message and not attachments):
+            return json.dumps({"error": "A target and message or attachments are required"})
         try:
-            from tools.send_message_tool import send_message_tool
-            return send_message_tool({"action": "send", "target": target, "message": message})
-        except ImportError:
-            return json.dumps({"error": "Send message tool not available"})
+            files = _decode_send_attachments(attachments)
+        except ValueError as exc:
+            return json.dumps({"error": str(exc)})
+        try:
+            try:
+                from gateway.outbound.send import send_message_tool
+            except ModuleNotFoundError as exc:
+                # Older Hermes versions keep the sender in tools. Do not mask a
+                # missing dependency inside the new sender by falling back.
+                if exc.name not in ("gateway.outbound", "gateway.outbound.send"):
+                    raise
+                from tools.send_message_tool import send_message_tool
+        except ImportError as exc:
+            return json.dumps({"error": f"Send message tool not available: {exc}"})
+        try:
+            return _send_with_attachments(send_message_tool, target, message, files)
         except Exception as e:
             return json.dumps({"error": f"Send failed: {e}"})
 
@@ -736,49 +870,67 @@ _BRIDGE_INSTRUCTIONS = (
     "Matrix, and other connected platforms."
 )
 _TOOLS_INSTRUCTIONS = (
-    " Also exposes Hermes' own capabilities (web search/extract, browser automation, "
+    " Also exposes Hermes' own capabilities (web search/extract, "
     "vision analysis, image generation, skills and text-to-speech) as directly callable tools."
+)
+_TOOLS_ONLY_INSTRUCTIONS = (
+    "Hermes Agent tool face. Exposes Hermes' own capabilities (web search/extract, vision "
+    "analysis, image generation, skills and text-to-speech) as directly callable tools. No "
+    "messaging, conversation or approval tools are served in this mode."
 )
 
 
-def create_mcp_server(event_bridge: Optional[EventBridge] = None, include_tools: bool = False) -> MCPServer:
-    """Create and return the Hermes MCP server with all tools registered.
+def create_mcp_server(event_bridge: Optional[EventBridge] = None, include_tools: bool = False,
+                      tools_only: bool = False) -> MCPServer:
+    """Create and return the Hermes MCP server.
 
-    *include_tools* (``--tools``) also registers the curated Hermes tool surface
-    (:data:`.hermes_tools.EXPOSED_TOOLS`) after the bridge tools; off by default."""
+    *include_tools* (``--tools``) adds the curated Hermes tool surface
+    (:data:`.hermes_tools.EXPOSED_TOOLS`) after the messaging bridge; *tools_only*
+    (``--tools-only``) serves that surface **instead of** the bridge — the safe face
+    without ``messages_send`` and the approval tools."""
     if not _MCP_SERVER_AVAILABLE:
         raise ImportError(f"MCP server requires the 'mcp' package. {_MCP_INSTALL_HINT}")
-    mcp = MCPServer("hermes", instructions=_BRIDGE_INSTRUCTIONS + (_TOOLS_INSTRUCTIONS if include_tools else ""))
-    handlers = _ToolHandlers(event_bridge or EventBridge())
-    for name in _TOOL_NAMES:
-        mcp.tool()(getattr(handlers, name))
-    if include_tools:
+    if tools_only:
+        mcp = MCPServer("hermes", instructions=_TOOLS_ONLY_INSTRUCTIONS)
+    else:
+        mcp = MCPServer("hermes", instructions=_BRIDGE_INSTRUCTIONS + (_TOOLS_INSTRUCTIONS if include_tools else ""))
+        handlers = _ToolHandlers(event_bridge or EventBridge())
+        for name in _TOOL_NAMES:
+            mcp.tool()(getattr(handlers, name))
+    if tools_only or include_tools:
         from .hermes_tools import register_hermes_tools
-        logger.info("exposed %d Hermes tools over MCP", register_hermes_tools(mcp, reserved=_TOOL_NAMES))
+        reserved = () if tools_only else _TOOL_NAMES
+        logger.info("exposed %d Hermes tools over MCP", register_hermes_tools(mcp, reserved=reserved))
     return mcp
 
 
-def run_mcp_server(verbose: bool = False, include_tools: bool = False, accept_hooks: bool = False) -> None:
+def run_mcp_server(verbose: bool = False, include_tools: bool = False, accept_hooks: bool = False,
+                   tools_only: bool = False) -> None:
     """Start the Hermes MCP server on stdio."""
     if not _MCP_SERVER_AVAILABLE:
         print(f"Error: MCP server requires the 'mcp' package.\n{_MCP_INSTALL_HINT}", file=sys.stderr)
         sys.exit(1)
     logging.basicConfig(level=logging.DEBUG if verbose else logging.WARNING, stream=sys.stderr)
-    if include_tools:
+    if include_tools or tools_only:
         from .hermes_tools import prepare_tool_process
         prepare_tool_process(accept_hooks=accept_hooks)
-    bridge = EventBridge()
-    bridge.start()
-    server = create_mcp_server(event_bridge=bridge, include_tools=include_tools)
+    # --tools-only serves no bridge tools, so it starts no event bridge (no state.db poller).
+    bridge = None if tools_only else EventBridge()
+    if bridge is not None:
+        bridge.prime()  # baseline now; the first events_poll / events_wait starts the poll thread
+        bridge._auto_start = True
+    server = create_mcp_server(event_bridge=bridge, include_tools=include_tools, tools_only=tools_only)
     import asyncio
 
     async def _run():
         try:
             await server.run_stdio_async()
         finally:
-            bridge.stop()
+            if bridge is not None:
+                bridge.stop()
 
     try:
         asyncio.run(_run())
     except KeyboardInterrupt:
-        bridge.stop()
+        if bridge is not None:
+            bridge.stop()

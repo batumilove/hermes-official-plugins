@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 BACKEND_NAME = "bubblewrap"
 PROMPT_SECTION_ID = "bubblewrap-sandbox"
-SETTING_KEYS = ("profile", "binds", "memory_mb", "cpu_seconds", "max_procs", "home_allow")
+SETTING_KEYS = ("profile", "binds", "memory_mb", "cpu_seconds", "max_procs", "home_allow", "hide", "home_default_deny")
 
 _PROFILE_CHOICES = (
     ("restricted", "restricted - read-only working directory, no network"),
@@ -107,14 +107,27 @@ class BubblewrapProvider(TerminalEnvironmentProvider):
             return ("needs_setup", "bwrap not found on PATH: install the bubblewrap package.")
         try:
             _path, failure = _sandbox().run_probe()
+            if failure is None:
+                failure = self.config_refusal()
         except Exception as exc:
             return ("unavailable", f"bwrap probe failed: {exc}")
         return ("ready", "") if failure is None else ("needs_setup", failure)
 
+    def config_refusal(self) -> Optional[str]:
+        """Why a sandbox built from this profile's settings would be refused (a bind, the home layout), else None."""
+        sandbox = _sandbox()
+        try:
+            config = self.load_config()
+        except ValueError as exc:
+            return str(exc)
+        return sandbox.config_refusal(config, sandbox.writable_root_for(_terminal_env("TERMINAL_CWD", "")))
+
     def doctor_checks(self) -> List[Tuple[bool, str, str]]:
         bwrap = shutil.which("bwrap")
         if not bwrap:
-            return [(False, "bwrap", "(not found: install the bubblewrap package, apt/dnf/pacman: bubblewrap)")]
+            return [(False, "bwrap", "(not found: install the bubblewrap package, apt/dnf/pacman: bubblewrap)"),
+                    (True, "hidden from commands",
+                     "(credential stores, agent sockets and HERMES_HOME are hidden; not an exhaustive list)")]
         try:
             ver = subprocess.run([bwrap, "--version"], capture_output=True, text=True, encoding="utf-8",
                                  errors="replace", timeout=5)
@@ -128,6 +141,11 @@ class BubblewrapProvider(TerminalEnvironmentProvider):
             failure = f"probe could not run: {exc}"
         rows.append((failure is None, "bwrap sandbox probe",
                      "(ok)" if failure is None else f"({failure}; allow unprivileged user namespaces for this user)"))
+        if failure is None:
+            refusal = self.config_refusal()
+            rows.append((refusal is None, "bubblewrap settings", "(ok)" if refusal is None else f"({refusal})"))
+        rows.append((True, "hidden from commands",
+                     "(credential stores, agent sockets and HERMES_HOME are hidden; not an exhaustive list)"))
         return rows
 
     def setup_instructions(self) -> List[str]:
@@ -190,6 +208,8 @@ class BubblewrapProvider(TerminalEnvironmentProvider):
         else:
             writable = "nothing (the working directory is read-only under this profile)"
         network = "the host network" if profile.share_net else "no network (loopback only)"
+        dot_only = config is None or config.home_default_deny == sandbox.bubblewrap_home.DENY_DOT
+        entries = "dot entries" if dot_only else "entries"
         file_tools = (
             "`read_file`, `write_file`, `patch` and `search_files` run through this sandbox too, so the same paths "
             "are hidden and read-only for them, and they share the commands' scratch directory ($TMPDIR)."
@@ -197,7 +217,7 @@ class BubblewrapProvider(TerminalEnvironmentProvider):
         return (
             f"Terminal sandbox: bubblewrap, profile `{profile.name}`. Every `terminal` and `execute_code` call runs "
             f"in its own bwrap sandbox on this host with the same paths: the filesystem is read-only except {writable}; "
-            "dot entries of the home directory that are not on the allowlist do not exist, the Hermes home is hidden, "
+            f"{entries} of the home directory that are not on the allowlist do not exist, the Hermes home is hidden, "
             "and credential paths below a visible entry appear empty; the Hermes scratch directory ($TMPDIR) is this "
             "sandbox's own and shows none of the files other sessions keep there; /tmp and /proc are private to "
             f"each command; it has {network}. A `Read-only file system` error, a missing or empty credential path or a "

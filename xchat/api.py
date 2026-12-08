@@ -116,11 +116,21 @@ class XChatApi:
             return
         await self._refresh_access_token()
 
-    async def _refresh_access_token(self) -> None:
-        """POST /2/oauth2/token (refresh_token grant). Rotates both tokens."""
+    async def _refresh_access_token(self, stale_access_token: str = "") -> None:
+        """POST /2/oauth2/token (refresh_token grant). Rotates both tokens.
+
+        ``stale_access_token`` is the bearer the caller just saw rejected. When
+        given, the guard below dedupes on the token itself, so a reactive 401
+        refresh still happens while the cached expiry is in the future (the
+        normal state for hours after any successful refresh).
+        """
         async with self._refresh_lock:
-            # Another task may have refreshed while we waited on the lock.
-            if self._token_expires_at and time.time() < self._token_expires_at - _TOKEN_REFRESH_SLACK:
+            if stale_access_token:
+                # Another task may have rotated while we waited on the lock.
+                if self._access_token != stale_access_token:
+                    return
+            # Proactive path: skip while the cached expiry is comfortably ahead.
+            elif self._token_expires_at and time.time() < self._token_expires_at - _TOKEN_REFRESH_SLACK:
                 return
             data = {
                 "grant_type": "refresh_token",
@@ -163,7 +173,8 @@ class XChatApi:
         _retried_auth: bool = False,
     ) -> dict[str, Any]:
         await self.ensure_token()
-        headers = {"Authorization": f"Bearer {self._access_token}"}
+        token_used = self._access_token
+        headers = {"Authorization": f"Bearer {token_used}"}
         resp = await self._http().request(
             method,
             f"{self._base_url}{path}",
@@ -172,8 +183,8 @@ class XChatApi:
             headers=headers,
         )
         if resp.status_code == 401 and self.can_refresh and not _retried_auth:
-            # Reactive refresh — covers the no-known-expiry case.
-            await self._refresh_access_token()
+            # Reactive refresh — covers a token the server rejected early.
+            await self._refresh_access_token(token_used)
             return await self._request(
                 method, path, params=params, json_body=json_body, _retried_auth=True
             )
@@ -292,6 +303,16 @@ class XChatApi:
             json_body={"seen_until_sequence_id": str(seen_until_sequence_id)},
         )
 
+    # -- activity subscriptions (stream intake) ----------------------------------
+
+    async def list_activity_subscriptions(self, user_id: str) -> dict[str, Any]:
+        """GET /2/activity/subscriptions — this account's X Activity API subscriptions."""
+        return await self._request("GET", "/2/activity/subscriptions", params={"user_id": user_id})
+
+    async def create_activity_subscription(self, body: dict[str, Any]) -> dict[str, Any]:
+        """POST /2/activity/subscriptions — needs the user token (``dm.read`` for chat events)."""
+        return await self._request("POST", "/2/activity/subscriptions", json_body=body)
+
     # -- media (encrypted attachments) ------------------------------------------
 
     async def media_upload(
@@ -341,18 +362,52 @@ class XChatApi:
         return media_hash_key
 
     async def media_download(self, conversation_id: str, media_hash_key: str) -> bytes:
-        """GET /2/chat/media/{conversation_id}/{media_hash_key} — encrypted blob."""
+        """GET /2/chat/media/{conversation_id}/{media_hash_key} — encrypted blob.
+
+        The body is read under the gateway's inbound-media cap rather than
+        buffered whole: a lying (or absent) ``Content-Length`` must not be able
+        to hold an oversized attachment in the gateway's memory.
+        """
+        from gateway.platforms.base import get_inbound_media_max_bytes
+
+        max_bytes = get_inbound_media_max_bytes()
         await self.ensure_token()
-        resp = await self._http().get(
-            f"{self._base_url}/2/chat/media/{self._conv_path_id(conversation_id)}/{media_hash_key}",
-            headers={"Authorization": f"Bearer {self._access_token}"},
-        )
-        if resp.status_code == 401 and self.can_refresh:
-            await self._refresh_access_token()
-            resp = await self._http().get(
-                f"{self._base_url}/2/chat/media/{self._conv_path_id(conversation_id)}/{media_hash_key}",
-                headers={"Authorization": f"Bearer {self._access_token}"},
-            )
-        if resp.status_code >= 300:
-            raise XChatApiError(resp.status_code, resp.text[:300])
-        return resp.content
+        url = f"{self._base_url}/2/chat/media/{self._conv_path_id(conversation_id)}/{media_hash_key}"
+        headers = {"Authorization": f"Bearer {self._access_token}"}
+        async with self._http().stream("GET", url, headers=headers) as resp:
+            if resp.status_code == 401 and self.can_refresh:
+                await self._refresh_access_token()
+                headers = {"Authorization": f"Bearer {self._access_token}"}
+                async with self._http().stream("GET", url, headers=headers) as retry:
+                    if retry.status_code >= 300:
+                        raise XChatApiError(retry.status_code, (await retry.aread()).decode("utf-8", "replace")[:300])
+                    return await self._read_body_with_limit(retry, max_bytes)
+            if resp.status_code >= 300:
+                raise XChatApiError(resp.status_code, (await resp.aread()).decode("utf-8", "replace")[:300])
+            return await self._read_body_with_limit(resp, max_bytes)
+
+    @staticmethod
+    async def _read_body_with_limit(response: Any, max_bytes: int) -> bytes:
+        """Read a response body under the inbound-media cap, refusing it while reading.
+
+        The declared ``Content-Length`` is checked first, then the running
+        total on every chunk, so a lying (or absent) header cannot smuggle more
+        than the cap past the check.
+        """
+        from gateway.platforms.base import validate_inbound_media_size
+
+        content_length = response.headers.get("content-length")
+        if content_length:
+            try:
+                declared_size = int(content_length)
+            except ValueError:
+                logger.debug("[xchat] ignoring invalid Content-Length for inbound media: %r", content_length)
+            else:
+                validate_inbound_media_size(declared_size, media_type="attachment", max_bytes=max_bytes)
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in response.aiter_bytes():
+            total += len(chunk)
+            validate_inbound_media_size(total, media_type="attachment", max_bytes=max_bytes)
+            chunks.append(chunk)
+        return b"".join(chunks)

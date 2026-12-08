@@ -7,6 +7,8 @@ network, no gateway process.
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import time
 from typing import Any, Dict, List, Optional
 
@@ -331,6 +333,92 @@ async def test_new_message_dispatched_after_backlog(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_shared_post_url_appended_to_text(monkeypatch):
+    """A post shared into the chat arrives as an attachment the media path
+    ignores (no media_hash_key). Its URL must reach the agent, or the typed
+    comment arrives with no referent."""
+    adapter = _make_adapter(monkeypatch)
+    api, crypto = _wire(adapter)
+    captured = _capture(adapter, monkeypatch)
+    adapter._cursors["111-999"] = "e1"
+    url = "https://x.com/someone/status/123"
+
+    crypto.decrypt_map["CCC"] = {
+        "type": "Message",
+        "id": "e3",
+        "sender_id": "111",
+        "conversation_id": "111:999",
+        "content": {
+            "text": "thoughts?",
+            "content_type": "Text",
+            "sent_from": "SHARE_SHEET",
+            "attachments": [{"post": {
+                "post_url": url, "rest_id": "123", "attachment_id": "a1"}}],
+        },
+    }
+    api.events_pages["111-999"] = {
+        "data": [{"id": "e3", "encoded_event": "CCC", "sender_id": "111"}]
+    }
+    await adapter._poll_conversation("111-999")
+
+    assert len(captured) == 1
+    assert captured[0].text == f"thoughts?\n{url}"
+
+
+@pytest.mark.asyncio
+async def test_shared_post_without_comment_still_dispatches(monkeypatch):
+    adapter = _make_adapter(monkeypatch)
+    api, crypto = _wire(adapter)
+    captured = _capture(adapter, monkeypatch)
+    adapter._cursors["111-999"] = "e1"
+
+    crypto.decrypt_map["CCC"] = {
+        "type": "Message",
+        "id": "e3",
+        "sender_id": "111",
+        "conversation_id": "111:999",
+        "content": {"text": "", "attachments": [
+            {"post": {"post_url": "https://x.com/a/status/1"}},
+            {"post": {"post_url": "not a url"}},
+            {"post": {"post_url": "https://x.com/a/status/1"}},
+        ]},
+    }
+    api.events_pages["111-999"] = {
+        "data": [{"id": "e3", "encoded_event": "CCC", "sender_id": "111"}]
+    }
+    await adapter._poll_conversation("111-999")
+
+    assert len(captured) == 1
+    assert captured[0].text == "https://x.com/a/status/1"
+
+
+@pytest.mark.asyncio
+async def test_shared_post_already_in_text_not_duplicated(monkeypatch):
+    adapter = _make_adapter(monkeypatch)
+    api, crypto = _wire(adapter)
+    captured = _capture(adapter, monkeypatch)
+    adapter._cursors["111-999"] = "e1"
+    url = "https://x.com/a/status/9"
+    crypto.decrypt_map["CCC"] = {
+        "type": "Message",
+        "id": "e3",
+        "sender_id": "111",
+        "conversation_id": "111:999",
+        "content": {
+            "text": url,
+            "attachments": [{"post": {"post_url": url}}],
+        },
+    }
+    api.events_pages["111-999"] = {
+        "data": [{"id": "e3", "encoded_event": "CCC", "sender_id": "111"}]
+    }
+    await adapter._poll_conversation("111-999")
+
+    assert len(captured) == 1
+    assert captured[0].text == url
+
+
+@pytest.mark.asyncio
 async def test_cursor_survives_restart_and_prune(monkeypatch):
     """The persisted cursor — not the in-memory dedup set — is the duplicate
     guard: a fresh adapter (restart) with a pruned/empty dedup set must not
@@ -496,6 +584,75 @@ async def test_self_chat_answers_owner_never_own_replies(monkeypatch):
     assert off.resolved_allowlist_user_ids() == set()
 
 
+def test_remember_sent_survives_concurrent_writers(monkeypatch, tmp_path):
+    """Two processes (gateway + cron/hermes send) writing at once must not clobber each other's id."""
+    import threading
+    from xchat_plugin import adapter as xchat_adapter
+
+    ids = [f"uuid-{i}" for i in range(20)]
+    errors = []
+
+    def worker(mid):
+        try:
+            for _ in range(5):
+                xchat_adapter._remember_sent(mid)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(m,)) for m in ids]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert not errors
+    loaded = set(xchat_adapter._load_sent_ids())
+    # Every writer's id must have survived (at least one record per id).
+    missing = [m for m in ids if m not in loaded]
+    assert not missing, f"lost ids: {missing}"
+
+
+def test_a_lock_timeout_retries_instead_of_writing_unlocked(monkeypatch, tmp_path):
+    """``msvcrt.locking(LK_LOCK)`` blocks ~9 s and then raises EDEADLK under contention.
+
+    ``_remember_sent`` treated that as "carry on without the lock", so two writers that both
+    timed out did an unlocked read-modify-write and clobbered each other's id. A timeout must be
+    retried, never traded for an unlocked write.
+    """
+    from xchat_plugin import adapter as xchat_adapter
+
+    attempts = {"n": 0}
+
+    def flaky_lock(fd):
+        attempts["n"] += 1
+        if attempts["n"] < 3:
+            raise OSError(36, "Resource deadlock avoided")
+
+    monkeypatch.setattr(xchat_adapter, "_lock_fd", flaky_lock)
+    monkeypatch.setattr(xchat_adapter, "_state_dir", lambda: tmp_path)
+
+    xchat_adapter._remember_sent("uuid-lock-retry")
+
+    assert attempts["n"] >= 3, "the lock was not retried"
+    assert "uuid-lock-retry" in xchat_adapter._load_sent_ids()
+
+
+def test_a_permanently_unavailable_lock_still_records_the_id(monkeypatch, tmp_path):
+    """After the retries are exhausted the id is still written - an unanswered self-chat echo is
+    worse than a racy append - but it must not spin forever."""
+    from xchat_plugin import adapter as xchat_adapter
+
+    def broken_lock(fd):
+        raise OSError(36, "Resource deadlock avoided")
+
+    monkeypatch.setattr(xchat_adapter, "_lock_fd", broken_lock)
+    monkeypatch.setattr(xchat_adapter, "_state_dir", lambda: tmp_path)
+
+    xchat_adapter._remember_sent("uuid-lock-giveup")
+
+    assert "uuid-lock-giveup" in xchat_adapter._load_sent_ids()
+
+
 @pytest.mark.asyncio
 async def test_keychange_routes_through_batch(monkeypatch):
     adapter = _make_adapter(monkeypatch)
@@ -546,6 +703,20 @@ async def test_discovery_adds_conversations(monkeypatch):
     assert adapter._conversations == {"111-222", "g333"}
 
 
+def test_discovery_runs_on_a_slower_cadence_than_polling(monkeypatch):
+    """#228: one list read per poll cycle spends the separate 1,000/day list budget in
+    ~8 hours at a 30 s interval; discovery is due at startup, then on its own cadence."""
+    adapter = _make_adapter(monkeypatch)
+    assert adapter._discovery_due() is True  # first pass always runs
+
+    adapter._initial_discovery_done = True
+    adapter._last_discovery_at = xchat_adapter.time.monotonic()
+    assert adapter._discovery_due() is False
+
+    adapter._last_discovery_at -= 601
+    assert adapter._discovery_due() is True
+
+
 def test_dedup_prune_bounds_memory(monkeypatch):
     adapter = _make_adapter(monkeypatch)
     now = time.time()
@@ -555,6 +726,18 @@ def test_dedup_prune_bounds_memory(monkeypatch):
     assert len(adapter._seen_event_ids) <= xchat_adapter.DEDUP_MAX_SIZE
     # Newest entries survive the prune.
     assert f"e{xchat_adapter.DEDUP_MAX_SIZE + 99}" in adapter._seen_event_ids
+
+
+def test_conversation_keys_persist_across_restarts(monkeypatch):
+    """Verified keys learned from a KeyChange survive a restart, so the next message
+    under a rotated key decrypts without waiting for the KeyChange to page in."""
+    adapter = _make_adapter(monkeypatch)
+    _, crypto = _wire(adapter)
+    adapter._absorb_key_batch("111:999", ["a2V5"])
+    assert adapter._conversation_keys["111-999"] == {"1": b"k"}
+
+    fresh = _make_adapter(monkeypatch)
+    assert fresh._conversation_keys["111-999"] == {"1": b"k"}
 
 
 # ---------------------------------------------------------------------------
@@ -1095,6 +1278,63 @@ async def test_standalone_new_conversation_handshake(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_handshake_wraps_the_newest_identity_version():
+    """An account keeps every identity it has ever registered, oldest first,
+    and X refuses a conversation key built on a superseded one ("one or more
+    participant keys do not use the latest public key version"). The handshake
+    must wrap the newest version, whatever order the API returns."""
+    api = FakeApi()
+    api.public_keys["999"] = [
+        {"public_key_version": "1793189036676", "public_key": "BOT-IPK",
+         "signing_public_key": "BOT-SPK", "identity_public_key_signature": "BOT-SIG"}
+    ]
+    api.public_keys["111"] = [
+        {"public_key_version": "1787584059885", "public_key": "OLDEST-IPK",
+         "signing_public_key": "OLDEST-SPK", "identity_public_key_signature": "OLDEST-SIG"},
+        {"public_key_version": "1793107625688", "public_key": "MIDDLE-IPK",
+         "signing_public_key": "MIDDLE-SPK", "identity_public_key_signature": "MIDDLE-SIG"},
+        {"public_key_version": "1793191919524", "public_key": "NEWEST-IPK",
+         "signing_public_key": "NEWEST-SPK", "identity_public_key_signature": "NEWEST-SIG"},
+    ]
+
+    class HandshakeCrypto(FakeCrypto):
+        def __init__(self):
+            super().__init__()
+            self.participants: List[Dict[str, Any]] = []
+
+        def load_keys(self, blob, version="1"):
+            pass
+
+        def set_identity(self, user_id):
+            pass
+
+        def set_cache_keys(self, enabled=True):
+            pass
+
+        def verify_key_binding(self, ipk, spk, sig):
+            return True
+
+        def prepare_conversation_key_change(self, public_keys, *, conversation_id=None):
+            self.participants = list(public_keys)
+            return {
+                "body": {"conversation_key_version": "1",
+                         "conversation_participant_keys": [], "action_signatures": []},
+                "conversation_key": b"fresh-key",
+                "conversation_key_version": "1",
+            }
+
+    crypto = HandshakeCrypto()
+    await xchat_adapter._initiate_conversation(api, crypto, "999", "111")
+
+    by_user = {p["user_id"]: p for p in crypto.participants}
+    assert by_user["111"]["key_version"] == "1793191919524"
+    assert by_user["111"]["public_key"] == "NEWEST-IPK"
+    # Control: the first record the API returns is a superseded one, so the
+    # previous records[0] rule selected exactly the version X rejects.
+    assert api.public_keys["111"][0]["public_key_version"] != by_user["111"]["key_version"]
+
+
+@pytest.mark.asyncio
 async def test_conversation_started_while_running_is_not_backlog(monkeypatch):
     """A DM that opens a new conversation after startup gets a reply; only conversations
     present at startup have a backlog to skip."""
@@ -1144,6 +1384,94 @@ async def test_idle_conversation_not_reread(monkeypatch):
     assert reads == []
 
 
+@pytest.mark.asyncio
+async def test_degraded_discovery_polls_known_conversations(monkeypatch, tmp_path):
+    monkeypatch.setattr(xchat_adapter, "_state_dir", lambda: tmp_path)
+    adapter = _make_adapter(monkeypatch)
+    api, _crypto = _wire(adapter)
+    adapter._conversations = {"111:999"}
+
+    calls = {"n": 0}
+
+    async def throttled(**_kw):
+        calls["n"] += 1
+        raise xchat_adapter.XChatRateLimited("rate limited", int(time.time()) + 600)
+
+    api.get_conversations = throttled
+
+    # The throttled list degrades to the known set instead of ending the cycle.
+    assert await adapter._discover_or_degrade() == {}
+    assert calls["n"] == 1
+    assert adapter._discovery_blocked_until > 0
+
+    # While the block is live the list is not called again.
+    assert await adapter._discover_or_degrade() == {}
+    assert calls["n"] == 1
+
+
+@pytest.mark.asyncio
+async def test_degraded_discovery_without_known_conversations_raises(monkeypatch, tmp_path):
+    monkeypatch.setattr(xchat_adapter, "_state_dir", lambda: tmp_path)
+    adapter = _make_adapter(monkeypatch)
+    api, _crypto = _wire(adapter)
+    adapter._conversations = set()
+
+    async def throttled(**_kw):
+        raise xchat_adapter.XChatRateLimited("rate limited", int(time.time()) + 600)
+
+    api.get_conversations = throttled
+
+    with pytest.raises(RuntimeError):
+        await adapter._discover_or_degrade()
+
+
+def test_known_conversations_persist_across_restart(monkeypatch, tmp_path):
+    monkeypatch.setattr(xchat_adapter, "_state_dir", lambda: tmp_path)
+    adapter = _make_adapter(monkeypatch)
+    adapter._conversations = {"111:999"}
+    adapter._persist_conversations()
+
+    path = tmp_path / "conversations.json"
+    assert path.exists()
+    # chmod(0o600) does not change the mode Windows reports (666). The mode is a
+    # POSIX property; the restart check below is what this test exists to prove.
+    if xchat_adapter.os.name != "nt":
+        assert oct(path.stat().st_mode)[-3:] == "600"
+
+    second = _make_adapter(monkeypatch)
+    second._load_conversations()
+    assert "111:999" in second._conversations
+
+
+def test_known_conversations_recover_from_cursor_state(monkeypatch, tmp_path):
+    monkeypatch.setattr(xchat_adapter, "_state_dir", lambda: tmp_path)
+    adapter = _make_adapter(monkeypatch)
+    adapter._conversations = set()
+    adapter._cursors = {"111-999": "e1"}
+    adapter._load_conversations()
+    assert "111-999" in adapter._conversations
+
+
+def test_poll_cycle_stays_inside_the_events_allowance(monkeypatch):
+    """#228: between discoveries each known conversation costs one events read per cycle, so
+    the cycle must stretch as conversations accumulate or the 10,000/day events budget dies too."""
+    adapter = _make_adapter(monkeypatch)
+    adapter._conversations = {"111-999"}
+    assert adapter._cycle_interval() == adapter._poll_interval
+    adapter._conversations = {f"{i}-999" for i in range(10)}
+    interval = adapter._cycle_interval()
+    assert 10 * 86400 / interval <= xchat_adapter.EVENTS_READS_PER_DAY
+
+
+def test_pinned_conversations_are_not_widened_by_persisted_state(monkeypatch, tmp_path):
+    monkeypatch.setattr(xchat_adapter, "_state_dir", lambda: tmp_path)
+    (tmp_path / "conversations.json").write_text('["111-999", "222-999"]')
+    adapter = _make_adapter(monkeypatch, conversation_ids=["333-999"])
+    adapter._cursors["444-999"] = "e1"
+    adapter._load_conversations()
+    assert adapter._conversations == {"333-999"}
+
+
 def test_send_target_forms():
     """`hermes send xchat:<id>` accepts the ids the API and events use; anything else is refused."""
     parse = xchat_adapter._parse_target_ref
@@ -1152,3 +1480,96 @@ def test_send_target_forms():
     assert parse("999") == ("999", None)
     assert parse("g12345") == ("g12345", None)
     assert parse("#general") is None
+
+@pytest.mark.asyncio
+async def test_a_keychange_refreshes_a_known_senders_roster(monkeypatch):
+    """#173: a second device's KeyChange must bring that version's signing key in, even though
+    the sender was already known - otherwise the rotated key never verifies and decryption is
+    wedged for good."""
+    adapter = _make_adapter(monkeypatch)
+    api, crypto = _wire(adapter)
+    adapter._cursors["111-999"] = "e1"
+    api.public_keys["111"] = [
+        {"public_key_version": "3", "signing_public_key": "SPK3", "public_key": "IPK3",
+         "identity_public_key_signature": "SIG3"}
+    ]
+    await adapter._register_signing_keys([{"id": "e0", "sender_id": "111"}])
+    assert [k["public_key_version"] for k in crypto.signing_keys] == ["3"]
+
+    # The phone registers a second identity and rotates the conversation key.
+    api.public_keys["111"].append(
+        {"public_key_version": "4", "signing_public_key": "SPK4", "public_key": "IPK4",
+         "identity_public_key_signature": "SIG4"}
+    )
+    key_change = base64.b64encode(json.dumps({"type": "KeyChange", "sender_id": "111"}).encode()).decode()
+    api.events_pages["111-999"] = {"data": [], "meta": {"conversation_key_events": [key_change]}}
+    await adapter._poll_conversation("111-999")
+
+    assert {k["public_key_version"] for k in crypto.signing_keys} == {"3", "4"}
+    assert crypto.signing_keys[-1]["public_key"] == "SPK4"
+    assert crypto.signing_keys[-1]["public_key_version"] == "4"
+
+
+@pytest.mark.asyncio
+async def test_the_roster_does_not_grow_on_repeat_keychanges(monkeypatch):
+    adapter = _make_adapter(monkeypatch)
+    api, crypto = _wire(adapter)
+    adapter._cursors["111-999"] = "e1"
+    api.public_keys["111"] = [
+        {"public_key_version": "4", "signing_public_key": "SPK4", "public_key": "IPK4",
+         "identity_public_key_signature": "SIG4"}
+    ]
+    key_change = base64.b64encode(json.dumps({"type": "KeyChange", "sender_id": "111"}).encode()).decode()
+    api.events_pages["111-999"] = {"data": [], "meta": {"conversation_key_events": [key_change]}}
+    await adapter._poll_conversation("111-999")
+    await adapter._poll_conversation("111-999")
+    assert [k["public_key_version"] for k in crypto.signing_keys] == ["4"]
+
+
+@pytest.mark.asyncio
+async def test_a_binary_keychange_from_the_accounts_other_device_refreshes_its_roster(monkeypatch):
+    """Real KeyChange blobs are Thrift, not JSON: the refresh must not depend on parsing the signer
+    out of the blob. The account's phone registers v2 and rotates the self-chat key (#173)."""
+    adapter = _make_adapter(monkeypatch)
+    api, crypto = _wire(adapter)
+    adapter._cursors["999-999"] = "e1"
+    api.public_keys["999"] = [
+        {"public_key_version": "1", "signing_public_key": "SPK1", "public_key": "IPK1",
+         "identity_public_key_signature": "SIG1"}
+    ]
+    await adapter._register_signing_keys([])
+    api.public_keys["999"].append(
+        {"public_key_version": "2", "signing_public_key": "SPK2", "public_key": "IPK2",
+         "identity_public_key_signature": "SIG2"}
+    )
+    thrift_like = base64.b64encode(b"\x0c\x00\x03\x0b\x00\x01\x00\x00\x00\r1795089016792").decode()
+    api.events_pages["999-999"] = {"data": [], "meta": {"conversation_key_events": [thrift_like]}}
+    await adapter._poll_conversation("999-999")
+    assert {k["public_key_version"] for k in crypto.signing_keys} == {"1", "2"}
+
+
+@pytest.mark.asyncio
+async def test_self_chat_handshake_names_the_conversation_for_the_real_sdk():
+    """`hermes send -t xchat:<own id>` with no stored key starts a self-chat handshake. The real
+    chat_xdk derives a 1:1 id only from two distinct users and raised "cannot derive a one-to-one
+    conversation id from 1 distinct user(s)" before any request was made (#173)."""
+    pytest.importorskip("chat_xdk")
+    crypto = XChatCrypto()
+    reg = crypto.generate_and_register_payload()
+    crypto.load_keys(reg["private_keys_b64"], reg["version"])
+    crypto.set_identity("999")
+    pub = reg["registration"]["public_key"]
+    api = FakeApi()
+    api.public_keys["999"] = [{
+        "public_key_version": reg["version"],
+        "public_key": pub["public_key"],
+        "signing_public_key": pub["signing_public_key"],
+        "identity_public_key_signature": pub["identity_public_key_signature"],
+    }]
+
+    out = await xchat_adapter._initiate_conversation(api, crypto, "999", "999")
+
+    assert out["conversation_key"]
+    assert api.key_changes and api.key_changes[0][0] == "999"
+    keys = api.key_changes[0][1]["conversation_participant_keys"]
+    assert [k["user_id"] for k in keys] == ["999"]
