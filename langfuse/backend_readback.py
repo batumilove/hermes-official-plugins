@@ -253,10 +253,7 @@ class ObservationReader:
         for page_number in range(1, self._max_pages + 1):
             page = self._page(query, deadline)
             if (not isinstance(page, dict) or not isinstance(page.get("data"), list)
-                    or not isinstance(page.get("meta"), dict) or "cursor" not in page["meta"]):
-                raise ReadbackError("invalid_response")
-            cursor = page["meta"]["cursor"]
-            if cursor is not None and not isinstance(cursor, str):
+                    or not isinstance(page.get("meta"), dict)):
                 raise ReadbackError("invalid_response")
             if len(observations) + len(page["data"]) > MAX_OBSERVATIONS:
                 raise ReadbackError("observation_limit")
@@ -266,9 +263,11 @@ class ObservationReader:
                     raise ReadbackError("duplicate_observation")
                 seen.add(item.id)
                 observations.append(item)
+            cursor = page["meta"].get("cursor")
             if cursor is None:
                 return Readback(trace_id, page_number, tuple(observations))
-            if not 0 < len(cursor) <= _CURSOR_BYTES or cursor in cursors:
+            if (not isinstance(cursor, str) or not 0 < len(cursor) <= _CURSOR_BYTES
+                    or cursor in cursors):
                 raise ReadbackError("invalid_cursor")
             cursors.add(cursor)
             query["cursor"] = cursor

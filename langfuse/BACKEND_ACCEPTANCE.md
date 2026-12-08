@@ -46,9 +46,7 @@ parent outside the captured inventory to represent the SDK's application-root
 boundary. Its logical Receipt parent is null. A self/internal parent, a second
 application root, an explicit false root flag, or wrong child parent cannot pass.
 An external root parent without that explicit boolean remains unverified.
-The reader requires an explicit `meta.cursor: null` on the final v2 page.
-Deployments that omit the cursor on the final page yield an unverified result.
-The explicit marker establishes completeness of that bounded query only.
+An exhausted cursor establishes completeness of that bounded query only.
 It cannot establish completeness of uninstrumented work or observations outside
 the selected time window.
 

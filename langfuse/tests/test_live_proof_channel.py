@@ -37,7 +37,7 @@ class Backend:
         self.calls += 1
         if self.fail:
             raise TimeoutError("synthetic private exception")
-        payload = json.dumps({"data": self.rows, "meta": {"cursor": None}}).encode()
+        payload = json.dumps({"data": self.rows, "meta": {}}).encode()
         result = io.BytesIO(payload)
         result.status, result.headers = 200, Message()
         result.headers["Content-Length"] = str(len(payload))
