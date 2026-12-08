@@ -53,7 +53,7 @@ class Backend:
         import io
         self.calls += 1
         meta = (dict(page=1, limit=100, totalItems=len(self.rows),
-                     totalPages=1 if self.rows else 0) if self.api_version == "v1" else {})
+                     totalPages=1 if self.rows else 0) if self.api_version == "v1" else {"cursor": None})
         data = json.dumps({"data": self.rows, "meta": meta}).encode()
         response = io.BytesIO(data)
         response.headers = Message()

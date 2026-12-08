@@ -21,7 +21,8 @@ def endpoint(tmp_path):
                     "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
                     "-keyout", str(key), "-out", str(cert)],
                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
-    state = {"requests": [], "status": 200, "body": json.dumps({"data": [], "meta": {}}).encode()}
+    state = {"requests": [], "status": 200,
+             "body": json.dumps({"data": [], "meta": {"cursor": None}}).encode()}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):

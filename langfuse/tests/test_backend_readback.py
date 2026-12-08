@@ -153,39 +153,68 @@ def test_cursor_exhaustion_including_empty_page_is_required():
         assert 0 < timeout <= 5
 
 
+@pytest.mark.parametrize("page", [
+    {"data": [observation()]},
+    {"data": [observation()], "meta": None},
+    {"data": [observation()], "meta": {}},
+    {"data": [observation()], "meta": {"cursor": 1}},
+    b'{"data":[],"meta":{"cursor":"next","cursor":null}}',
+])
+def test_v2_missing_or_ambiguous_cursor_metadata_is_invalid(page):
+    r, _ = reader(page)
+    with pytest.raises(ReadbackError, match="^invalid_response$"):
+        r.read(TRACE, start_time=START, end_time=START + 10)
+
+
+def test_v2_explicit_null_cursor_completes_a_single_page():
+    r, transport = reader({"data": [observation()], "meta": {"cursor": None}})
+    result = r.read(TRACE, start_time=START, end_time=START + 10)
+    assert result.complete and result.pages == 1
+    assert len(result.observations) == len(transport.requests) == 1
+
+
+def test_v2_cursor_remaining_at_page_limit_is_an_error():
+    r, transport = reader({"data": [observation()], "meta": {"cursor": "next"}}, max_pages=1)
+    with pytest.raises(ReadbackError, match="^page_limit$"):
+        r.read(TRACE, start_time=START, end_time=START + 10)
+    assert len(transport.requests) == 1
+
+
 @pytest.mark.parametrize("changes", [
     {"traceId": "d" * 32}, {"projectId": "other"}, {"id": "invalid"},
     {"parentObservationId": "invalid"}, {"startTime": "2026-11-06"},
     {"startTime": stamp(START - 1)}, {"startTime": stamp(START + 10)},
     {"endTime": stamp(START)}, {"endTime": "bad"}])
 def test_wrong_identity_or_invalid_timestamps_never_become_evidence(changes):
-    r, _ = reader({"data": [observation(**changes)], "meta": {}})
+    r, _ = reader({"data": [observation(**changes)], "meta": {"cursor": None}})
     with pytest.raises(ReadbackError, match="invalid_observation"):
         r.read(TRACE, start_time=START, end_time=START + 10)
 
 
 def test_open_observation_is_preserved_as_open_not_delivered():
-    r, _ = reader({"data": [observation(endTime=None)], "meta": {}})
+    r, _ = reader({"data": [observation(endTime=None)], "meta": {"cursor": None}})
     result = r.read(TRACE, start_time=START, end_time=START + 10)
     assert result.complete and result.observations[0]["ended"] is False
 
 
-@pytest.mark.parametrize("pages", [
-    ({"data": [observation(), observation()], "meta": {}},),
-    ({"data": [observation()], "meta": {"cursor": "x"}},
-     {"data": [observation()], "meta": {}}),
-    ({"data": [], "meta": {"cursor": "x"}},
-     {"data": [], "meta": {"cursor": "x"}}),
-    ({"data": [], "meta": {"cursor": "x"}},)])
-def test_duplicate_rows_and_unfinished_pagination_fail_closed(pages):
+@pytest.mark.parametrize("pages,reason", [
+    (({"data": [observation(), observation()], "meta": {"cursor": None}},),
+     "duplicate_observation"),
+    (({"data": [observation()], "meta": {"cursor": "x"}},
+      {"data": [observation()], "meta": {"cursor": None}}), "duplicate_observation"),
+    (({"data": [], "meta": {"cursor": "x"}}, {"data": [], "meta": {"cursor": "x"}}),
+     "invalid_cursor"),
+    (({"data": [observation()], "meta": {"cursor": "x"}}, {"data": [], "meta": {}}),
+     "invalid_response"),
+])
+def test_duplicate_rows_and_unfinished_pagination_fail_closed(pages, reason):
     r, _ = reader(*pages, max_pages=len(pages))
-    with pytest.raises(ReadbackError):
+    with pytest.raises(ReadbackError, match=f"^{reason}$"):
         r.read(TRACE, start_time=START, end_time=START + 10)
 
 
-@pytest.mark.parametrize("page", [b"not json", b"[]", b'{"data":[],"data":[],"meta":{}}',
-                                  {"data": [], "meta": {"cursor": 1}}, {"data": []},
-                                  {"data": [], "meta": None}, b" " * (1048576 + 1)])
+@pytest.mark.parametrize("page", [b"not json", b"[]", b'{"data":[],"data":[],"meta":{"cursor":null}}',
+                                  b" " * (1048576 + 1)])
 def test_malformed_or_oversized_response_has_no_positive_prefix(page):
     r, _ = reader(page)
     with pytest.raises(ReadbackError):
@@ -209,7 +238,7 @@ def test_only_explicit_https_endpoint_without_embedded_credentials(url):
 
 def test_unknown_response_fields_never_reach_retained_evidence():
     r, _ = reader({"data": [observation(input="SENSITIVE_SENTINEL", output="SENSITIVE_SENTINEL")],
-                   "meta": {}, "debug": "SENSITIVE_SENTINEL"})
+                   "meta": {"cursor": None}, "debug": "SENSITIVE_SENTINEL"})
     result = r.read(TRACE, start_time=START, end_time=START + 10)
     assert "SENSITIVE_SENTINEL" not in repr(result)
 
@@ -242,7 +271,7 @@ def test_invalid_window_is_rejected_before_network(start, end):
 
 
 def test_snapshot_is_not_mutable_through_returned_rows():
-    r, _ = reader({"data": [observation()], "meta": {}})
+    r, _ = reader({"data": [observation()], "meta": {"cursor": None}})
     result = r.read(TRACE, start_time=START, end_time=START + 10)
     result.observations[0]["ended"] = False
     assert result.observations[0]["ended"] is True
@@ -255,7 +284,7 @@ def test_snapshot_is_not_mutable_through_returned_rows():
     [("Transfer-Encoding", "gzip")]])
 def test_ambiguous_http_framing_is_refused(headers):
     from types import SimpleNamespace
-    r, transport = reader({"data": [], "meta": {}})
+    r, transport = reader({"data": [], "meta": {"cursor": None}})
     response = transport.open(None, timeout=1)
     response.headers = Message()
     for name, value in headers:
@@ -295,7 +324,8 @@ def test_streaming_size_cap_without_content_length(transfer_encoding):
 
 @pytest.mark.parametrize("flag", [True, False])
 def test_reader_preserves_physical_parent_and_validated_logical_root(flag):
-    r, _ = reader({"data": [observation(parent="d" * 16, isRootObservation=flag)], "meta": {}})
+    r, _ = reader({"data": [observation(parent="d" * 16, isRootObservation=flag)],
+                   "meta": {"cursor": None}})
     result = r.read(TRACE, start_time=START, end_time=START + 10)
     assert result.observations[0]["parent_id"] == "d" * 16
     assert result.observations[0]["is_root"] is flag
@@ -303,6 +333,6 @@ def test_reader_preserves_physical_parent_and_validated_logical_root(flag):
 
 @pytest.mark.parametrize("flag", [None, 1, "true", [], {}])
 def test_non_boolean_logical_root_is_not_evidence(flag):
-    r, _ = reader({"data": [observation(isRootObservation=flag)], "meta": {}})
+    r, _ = reader({"data": [observation(isRootObservation=flag)], "meta": {"cursor": None}})
     with pytest.raises(ReadbackError, match="invalid_observation"):
         r.read(TRACE, start_time=START, end_time=START + 10)
